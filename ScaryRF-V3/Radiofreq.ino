@@ -43,6 +43,79 @@ void IRAM_ATTR rawCaptureISR() {
   }
 }
 
+// ==================== FREQUENCIA CUSTOMIZADA (livre) ====================
+// Sintoniza o CC1101 em qualquer MHz dentro da faixa suportada pelo modulo
+// (300-348 / 387-464 / 779-928 MHz). Fora da faixa, o setMHZ nao sintoniza de
+// verdade — por isso validamos antes. Retorna false se a frequencia for invalida.
+bool tuneFreeFreq(float mhz) {
+  if (!(mhz >= 300.0 && mhz <= 928.0)) return false;
+  bool inBand = (mhz >= 300.0 && mhz <= 348.0) ||
+                (mhz >= 387.0 && mhz <= 464.0) ||
+                (mhz >= 779.0 && mhz <= 928.0);
+  if (!inBand) return false;
+  currentFreq = mhz;
+  ELECHOUSE_cc1101.setMHZ(mhz);
+  ELECHOUSE_cc1101.SetRx();
+  return true;
+}
+
+// Editor de frequencia livre estilo ManualGen: UP/DOWN ajusta, RIGHT/LEFT move
+// o digito, OK confirma. Comeca em 'start' (MHz). Retorna 0 se cancelado.
+float editFreeFreq(float start) {
+  uint32_t hz = (uint32_t)(start * 1000000.0 + 0.5); // 6 digitos: XXXXXX MHz
+  int cur = 0;                                      // 0 = digito mais a esquerda
+  const int NDIG = 6;
+
+  while (true) {
+    if (btnUp.isPressed()) {
+      int shift = (NDIG - 1 - cur);
+      int d = (hz / (uint32_t)pow(10, shift)) % 10;
+      d = (d + 1) % 10;
+      hz = hz - ((hz / (uint32_t)pow(10, shift)) % 10) * (uint32_t)pow(10, shift)
+             + d * (uint32_t)pow(10, shift);
+    }
+    if (btnDown.isPressed()) {
+      int shift = (NDIG - 1 - cur);
+      int d = (hz / (uint32_t)pow(10, shift)) % 10;
+      d = (d + 9) % 10;
+      hz = hz - ((hz / (uint32_t)pow(10, shift)) % 10) * (uint32_t)pow(10, shift)
+             + d * (uint32_t)pow(10, shift);
+    }
+    if (btnRight.isPressed()) cur = (cur + 1) % NDIG;
+    if (btnLeft.isPressed()) {
+      // LEFT na primeira coluna cancela; nas demais apenas volta o cursor.
+      if (cur == 0) return 0;
+      cur = (cur + NDIG - 1) % NDIG;
+    }
+    if (btnOk.isPressed()) {
+      float mhz = hz / 1000000.0;
+      if (tuneFreeFreq(mhz)) return mhz;
+      showMessage("Out of range", "300-348 387-464", "779-928 MHz");
+      delay(1200);
+    }
+
+    u8g2.clearBuffer();
+    u8g2.setFont(u8g2_font_6x10_tf);
+    u8g2.setCursor(0, 12); u8g2.print("Custom frequency");
+    u8g2.setFont(u8g2_font_7x13_tf);
+    int x0 = 12;
+    for (int d = 0; d < NDIG; d++) {
+      int digit = (hz / (uint32_t)pow(10, NDIG - 1 - d)) % 10;
+      char s[2] = { (char)('0' + digit), 0 };
+      int x = x0 + d * 10;
+      u8g2.drawStr(x, 34, s);
+      if (d == cur) u8g2.drawHLine(x, 36, 8);
+      if (d == 3) u8g2.drawPixel(x - 2, 34); // ponto decimal
+    }
+    u8g2.setFont(u8g2_font_6x10_tf);
+    u8g2.drawStr(78, 34, "MHz");
+    u8g2.setFont(u8g2_font_5x7_tf);
+    u8g2.drawStr(0, 56, "L/R move  UP/DN val  OK:set <:cancel");
+    u8g2.sendBuffer();
+    delay(10);
+  }
+}
+
 // Nome do protocolo a partir do numero do RCSwitch. Atencao: o numero e um
 // PERFIL DE TEMPORIZACAO, nao a identidade do chip — varios chips caem no mesmo
 // protocolo. Nomeamos os de chip conhecido; nos demais mostramos o TE (pulse
@@ -106,11 +179,88 @@ void bitbangRaw(uint8_t repeats, uint16_t gapMs) {
   }
 }
 
+// ==================== FALLBACK RAW NO REPLAY ====================
+// Controles de codigo rolling (Keeloq e afins) nao sao decodificaveis pelo
+// RCSwitch — o valor chega 0 ou incompleto e o replay por Key nunca funciona.
+// Neste caso capturamos a forma de onda crua pela mesma ISR do modo Raw e
+// retransmitimos por bit-bang: como um rolling-code e valido apenas 1 vez,
+// o replay cru serve para testes autorizados de replay de codigos fixos que
+// o decoder nao reconheceu (e nao quebra travamento por sequencia).
+// Retorna true se reproduziu algo.
+bool rawFallbackReplay(float mhz) {
+  rawCapture.dataPoints = 0;
+  rawCapture.lastTime = 0;
+  rawCapture.initialLevel = false;
+  rawCapture.recording = false;
+
+  attachInterrupt(digitalPinToInterrupt(RX_PIN), rawCaptureISR, CHANGE);
+
+  // Aguarda uma nova transmissao (ate ~4s): arma pela RSSI, igual ao modo Raw.
+  bool armed = false, done = false;
+  unsigned long t0 = millis(), armedStart = 0, lastSignalMs = 0;
+  while (!done && millis() - t0 < 4000) {
+    if (btnLeft.isPressed()) break; // usuario cancelou
+    int rssi = ELECHOUSE_cc1101.getRssi();
+    bool signalPresent = (rssi > rfData.rssi_threshold);
+    if (!armed) {
+      if (signalPresent) {
+        rawCapture.dataPoints = 0;
+        rawCapture.lastTime = 0;
+        rawCapture.recording = true;
+        armed = true;
+        armedStart = millis();
+        lastSignalMs = millis();
+      } else {
+        rawCapture.dataPoints = 0;
+        rawCapture.lastTime = 0;
+      }
+    } else {
+      if (signalPresent) lastSignalMs = millis();
+      if (millis() - lastSignalMs > RAW_RSSI_LOST_MS) done = true;
+      if (millis() - armedStart > RAW_MAX_REC_MS) done = true;
+      if (rawCapture.dataPoints >= MAX_SAMPLES) done = true;
+    }
+    u8g2.clearBuffer();
+    u8g2.setFont(u8g2_font_6x10_tf);
+    u8g2.drawStr(0, 20, "RAW fallback:");
+    u8g2.setCursor(0, 34);
+    u8g2.print(armed ? "Capturing..." : "Press remote...");
+    u8g2.setCursor(0, 56); u8g2.print("< Cancel");
+    u8g2.sendBuffer();
+    delay(2);
+  }
+
+  rawCapture.recording = false;
+  detachInterrupt(digitalPinToInterrupt(RX_PIN));
+
+  if (rawCapture.dataPoints == 0) {
+    showMessage("No RAW signal");
+    delay(800);
+    return false;
+  }
+
+  u8g2.clearBuffer();
+  u8g2.setFont(u8g2_font_6x10_tf);
+  u8g2.drawStr(0, 30, "RAW replay...");
+  u8g2.sendBuffer();
+
+  mySwitch.disableReceive();
+  digitalWrite(TX_PIN, LOW);
+  ELECHOUSE_cc1101.setMHZ(mhz);
+  ELECHOUSE_cc1101.SetTx();
+  delay(15);
+  bitbangRaw(RAW_REPLAY_REPEATS, RAW_REPLAY_GAP_MS);
+  digitalWrite(TX_PIN, LOW);
+  ELECHOUSE_cc1101.SetRx();
+  mySwitch.enableReceive(RX_PIN);
+  return true;
+}
+
 // ==================== FUNÇÃO DETECT (REPLAY) ====================
 void Detect() {
   static const CmdEntry replayCmds[] = {
     { CMD_OK, "Send" }, { CMD_LEFT, "Back" },
-    { CMD_DOWN, "Save" }, { CMD_RIGHT, "Saved" }
+    { CMD_DOWN, "Save" }, { CMD_RIGHT, "Freq" }
   };
 
   // Frequencia de trabalho: comeca na currentFreq (config no boot) e cicla com UP.
@@ -121,14 +271,43 @@ void Detect() {
   rfData.receivedValue = 0;
   bool redraw = true;
 
+  // --- Detector de rolling-code ---
+  // Heuristica: se o MESMO protocolo/tamanho de quadro chega repetidamente com
+  // CODIGOS diferentes, o transmissor usa codigo rolante (Keeloq e afins) e o
+  // replay por Key estara sempre obsoleto. 'lastChangeMs' da um tempo para a
+  // contagem decrescer quando o controle fica parado (evita rotulo eterno).
+  unsigned long lastCode = 0;
+  int lastCodeBits = 0, lastCodeProto = 0;
+  int codeChanges = 0;
+  unsigned long lastChangeMs = 0;
+  bool rollingSuspect = false;
+
   while (true) {
     if (btnLeft.isPressed()) break; // voltar
 
-    // UP cicla a frequencia (atualiza a currentFreq global)
+    // Rolling-code so faz sentido em codigos fixos novos: ao trocar de canal
+    // (ou sintonizar uma frequencia livre), zera o historico do detector.
     if (btnUp.isPressed()) {
       freqIdx = (freqIdx + 1) % FREQ_LIST_LEN;
       rfData.mhz = applyFreqIndex(freqIdx);
       rfData.receivedValue = 0; // novo canal -> limpa o ultimo codigo
+      codeChanges = 0; rollingSuspect = false; lastCode = 0;
+      redraw = true;
+    }
+    if (btnRight.isPressed()) {
+      float f = editFreeFreq(rfData.mhz);
+      if (f > 0) {
+        rfData.mhz = f;
+        rfData.receivedValue = 0;
+        codeChanges = 0; rollingSuspect = false; lastCode = 0;
+      }
+      redraw = true;
+    }
+
+    // Apos 3s sem receber nada, a suspeita decaiu — volta a tratar como fixo.
+    if (rollingSuspect && millis() - lastChangeMs > 3000) {
+      rollingSuspect = false;
+      codeChanges = 0;
       redraw = true;
     }
 
@@ -141,7 +320,7 @@ void Detect() {
       u8g2.setCursor(0, 11);
       u8g2.printf("%.2f MHz", rfData.mhz);
       u8g2.setFont(u8g2_font_5x7_tf);
-      u8g2.drawStr(90, 8, "UP:ch");
+      u8g2.drawStr(90, 8, "UP:ch >:free");
       u8g2.setFont(u8g2_font_6x10_tf);
       if (rfData.receivedValue != 0) {
         u8g2.setCursor(0, 22);
@@ -151,6 +330,13 @@ void Detect() {
         u8g2.print(protocolName(rfData.receivedProtocol, rfData.receivedBitLength));
         u8g2.setCursor(0, 42);
         u8g2.printf("Bits:%d TE:%dus", rfData.receivedBitLength, rfData.receivedDelay);
+        if (rollingSuspect) {
+          // Codigo mudou entre recepcoes -> provavel rolling-code: o replay
+          // pelo RCSwitch (Key) falha; OK passa a usar o fallback RAW.
+          u8g2.setFont(u8g2_font_5x7_tf);
+          u8g2.drawStr(0, 52, "ROLLING? replay won't work");
+          u8g2.drawStr(0, 60, "OK: RAW fallback");
+        }
       } else {
         u8g2.setCursor(0, 28);
         u8g2.print("Waiting signal...");
@@ -163,7 +349,22 @@ void Detect() {
     if (mySwitch.available()) {
       unsigned long value = mySwitch.getReceivedValue();
       if (value != 0) {
-        if (value != rfData.receivedValue) redraw = true;
+        if (value != rfData.receivedValue) {
+          // codigo novo nesta sessao: conta a mudanca se o "formato" do quadro
+          // (protocolo + bits) for igual ao anterior — assinatura de rolling.
+          if (lastCode != 0 && rfData.receivedBitLength == lastCodeBits &&
+              rfData.receivedProtocol == lastCodeProto && codeChanges < 20) {
+            codeChanges++;
+            if (codeChanges >= 3) rollingSuspect = true;
+          } else if (lastCode == 0 || codeChanges == 0) {
+            // primeira leitura (ou quadro de formato diferente): nao conta
+          }
+          lastChangeMs = millis();
+          lastCode = value;
+          lastCodeBits = mySwitch.getReceivedBitlength();
+          lastCodeProto = mySwitch.getReceivedProtocol();
+          redraw = true;
+        }
         rfData.receivedValue = value;
         rfData.receivedBitLength = mySwitch.getReceivedBitlength();
         rfData.receivedProtocol = mySwitch.getReceivedProtocol();
@@ -173,26 +374,29 @@ void Detect() {
     }
 
     // === REPLAY ===
-    if (btnOk.isPressed() && rfData.receivedValue != 0) {
-      mySwitch.disableReceive();
-      mySwitch.enableTransmit(TX_PIN);
-      ELECHOUSE_cc1101.SetTx();
+    if (btnOk.isPressed()) {
+      if (rollingSuspect) {
+        // Nao adianta retransmitir um Key obsoleto: captura a onda crua do
+        // proximo disparo do controle e reproduz por bit-bang.
+        rawFallbackReplay(rfData.mhz);
+        redraw = true;
+      } else if (rfData.receivedValue != 0) {
+        mySwitch.disableReceive();
+        mySwitch.enableTransmit(TX_PIN);
+        ELECHOUSE_cc1101.SetTx();
 
-      mySwitch.setProtocol(rfData.receivedProtocol);
-      mySwitch.send(rfData.receivedValue, rfData.receivedBitLength);
+        mySwitch.setProtocol(rfData.receivedProtocol);
+        mySwitch.send(rfData.receivedValue, rfData.receivedBitLength);
 
-      delay(200);
+        delay(200);
 
-      ELECHOUSE_cc1101.SetRx();
-      mySwitch.disableTransmit();
-      mySwitch.enableReceive(RX_PIN);
+        ELECHOUSE_cc1101.SetRx();
+        mySwitch.disableTransmit();
+        mySwitch.enableReceive(RX_PIN);
+      }
     }
     if (btnDown.isPressed()) {
       saveSignal();
-      redraw = true;
-    }
-    if (btnRight.isPressed()) {
-      Saved();
       redraw = true;
     }
 
@@ -682,7 +886,7 @@ void retransmitSignal(float mhz) {
 
 void Raw() {
   static const CmdEntry rawIdleCmds[] = {
-    { CMD_OK, "Capt" }, { CMD_UP, "Ch" }, { CMD_LEFT, "Exit" }
+    { CMD_OK, "Capt" }, { CMD_UP, "Ch" }, { CMD_RIGHT, "Free" }, { CMD_LEFT, "Exit" }
   };
   bool exitall = false;
   int freqIdx = freqIndexFor(currentFreq);
@@ -690,7 +894,8 @@ void Raw() {
   while (!exitall) {
     float mhz = applyFreqIndex(freqIdx);
 
-    // Prompt: UP cicla a frequencia, OK comeca a captura, LEFT sai.
+    // Prompt: UP cicla a frequencia, RIGHT sintoniza uma frequencia livre
+    // (fora da lista), OK comeca a captura, LEFT sai.
     bool startCapture = false;
     bool redrawP = true;
     while (!startCapture && !exitall) {
@@ -701,6 +906,11 @@ void Raw() {
         mhz = applyFreqIndex(freqIdx);
         redrawP = true;
       }
+      if (btnRight.isPressed()) {
+        float f = editFreeFreq(mhz);
+        if (f > 0) mhz = f;
+        redrawP = true;
+      }
       if (redrawP) {
         redrawP = false;
         u8g2.clearBuffer();
@@ -708,11 +918,11 @@ void Raw() {
         u8g2.setCursor(0, 12);
         u8g2.printf("%.2f MHz", mhz);
         u8g2.setFont(u8g2_font_5x7_tf);
-        u8g2.drawStr(92, 9, "UP:ch");
+        u8g2.drawStr(92, 9, "UP:ch >:free");
         u8g2.setFont(u8g2_font_6x10_tf);
         u8g2.setCursor(0, 28);
         u8g2.print("Hold OK: capture");
-        drawCommandBar(rawIdleCmds, 3);
+        drawCommandBar(rawIdleCmds, 4);
         u8g2.sendBuffer();
       }
       delay(10);
@@ -1102,7 +1312,7 @@ void DeBruijn() {
 }
 
 // ==================== SPECTRUM ANALYZER ====================
-// Varre uma banda ao redor da frequencia do switch e desenha a RSSI em 128
+// Varre uma banda ao redor da frequencia de trabalho e desenha a RSSI em 128
 // barras, marcando o pico. Aqui nao usamos a ISR: e so leitura de RSSI por passo.
 #define SPECTRUM_SPAN 2.0 // largura da banda varrida (MHz)
 
@@ -1111,10 +1321,13 @@ void Spectrum() {
   // toque nao ser "consumido" por dois checks e o modo nunca sair (travar).
   bool exit = false;
   int freqIdx = freqIndexFor(currentFreq);
+  float customCenter = currentFreq; // usado quando a banda e fora da lista
+  bool usingCustom = (freqIdx < 0); // comecou em frequencia livre?
 
   while (!exit) {
-    currentFreq = subghz_frequency_list[freqIdx] / 1000000.0;
-    float center = currentFreq; // UP cicla a banda central
+    float center = usingCustom ? customCenter
+                               : subghz_frequency_list[freqIdx] / 1000000.0;
+    currentFreq = center;          // o pico detectado pode ser sintonizado depois
     float startF = center - SPECTRUM_SPAN / 2.0;
     float stepF  = SPECTRUM_SPAN / 128.0;
 
@@ -1142,13 +1355,37 @@ void Spectrum() {
     u8g2.setFont(u8g2_font_5x7_tf);
     u8g2.setCursor(0, 7);
     u8g2.printf("Pk %.2f %ddBm", peakF, peakRssi);
-    u8g2.drawStr(104, 7, "<Esc");
+    u8g2.drawStr(94, 7, ">Go <Esc");
     u8g2.drawHLine(0, 9, 128);
     u8g2.drawVLine(peakX, 9, 3);
     u8g2.sendBuffer();
 
     // UP cicla a banda central (proxima frequencia da lista)
-    if (btnUp.isPressed()) freqIdx = (freqIdx + 1) % FREQ_LIST_LEN;
+    if (btnUp.isPressed()) {
+      freqIdx = (freqIdx + 1) % FREQ_LIST_LEN;
+      usingCustom = false;
+    }
+
+    // RIGHT: sintoniza o CC1101 no pico da varredura (frequenca entre canais —
+    // exatamente o caso de uso do spectrum analyzer).
+    if (btnRight.isPressed()) {
+      if (tuneFreeFreq(peakF)) {
+        usingCustom = true;
+        customCenter = peakF;
+      } else {
+        showMessage("Peak out of band");
+        delay(800);
+      }
+    }
+
+    // DOWN: abre o editor de frequencia livre para reposicionar a banda
+    if (btnDown.isPressed()) {
+      float f = editFreeFreq(center);
+      if (f > 0) {
+        customCenter = f;
+        usingCustom = true;
+      }
+    }
   }
 
   // Espera soltar o LEFT: como usamos isHeld() (nao consome o evento), sem isto
