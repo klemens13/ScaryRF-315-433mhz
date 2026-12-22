@@ -75,6 +75,8 @@ enum SystemState {
   STATE_RF_MANUAL,
   STATE_WIFI_DEAUTH,
   STATE_WIFI_EVIL_PORTAL,
+  STATE_ESPNOW_CTRL,
+  STATE_ESPNOW_TARGET,
   STATE_BLE_SPAM,
   STATE_BLE_SCAN,
   STATE_BLE_BADBLE,
@@ -120,6 +122,7 @@ static const uint32_t subghz_frequency_list[] = {
 struct Config {
   float mainFreq = 433.92;          // frequencia padrao ao abrir a captura
   char  deviceName[16] = "ScaryRF"; // nome BLE (ex.: teclado do Bad-BLE)
+  uint8_t autoLog = 0;              // 1 = grava todo sinal recebido em /Subghz/autoNNNN.sub
 };
 Config config;
 
@@ -174,6 +177,12 @@ const menu_entry_type wifi_submenu[] = {
   { NULL, 0, NULL, NULL }
 };
 
+const menu_entry_type espnow_submenu[] = {
+  { u8g2_font_open_iconic_all_4x_t, 169, "Controller", NULL },
+  { u8g2_font_open_iconic_all_4x_t, 168, "Target", NULL },
+  { NULL, 0, NULL, NULL }
+};
+
 const menu_entry_type blespam_submenu[] = {
   { u8g2_font_open_iconic_all_4x_t, 94, "Apple", NULL },
   { u8g2_font_open_iconic_all_4x_t, 94, "Windows", NULL },
@@ -204,6 +213,7 @@ const menu_entry_type menu_entry_list[] = {
   { u8g2_font_open_iconic_all_4x_t, 84, "RF Tools", radio_freq_submenu },
   { u8g2_font_open_iconic_all_4x_t, 247, "Wifi", wifi_submenu },
   { u8g2_font_open_iconic_all_4x_t, 94, "Bluetooth", bluetooth_submenu },
+  { u8g2_font_open_iconic_all_4x_t, 169, "ESP-NOW", espnow_submenu },
   { u8g2_font_open_iconic_all_4x_t, 167, "Files", NULL },
   { u8g2_font_open_iconic_all_4x_t, 129, "Config", NULL },
   { NULL, 0, NULL, NULL }
@@ -501,6 +511,8 @@ void selectMenuItem(const char* name) {
   else if (strcmp(name, "Bad-BLE") == 0)       currentSystemState = STATE_BLE_BADBLE;
   else if (strcmp(name, "Deauther") == 0) currentSystemState = STATE_WIFI_DEAUTH;
   else if (strcmp(name, "Evil portal") == 0) currentSystemState = STATE_WIFI_EVIL_PORTAL;
+  else if (strcmp(name, "Controller") == 0) currentSystemState = STATE_ESPNOW_CTRL;
+  else if (strcmp(name, "Target") == 0) currentSystemState = STATE_ESPNOW_TARGET;
 }
 
 void handleMenuNavigation() {
@@ -634,8 +646,17 @@ void executeState() {
       drawCurrentMenu();
       break;
     case STATE_WIFI_EVIL_PORTAL:
-      showMessage("In progress...");
-      delay(2000);
+      EvilPortal();
+      currentSystemState = STATE_MENU;
+      drawCurrentMenu();
+      break;
+    case STATE_ESPNOW_CTRL:
+      EspnowController();
+      currentSystemState = STATE_MENU;
+      drawCurrentMenu();
+      break;
+    case STATE_ESPNOW_TARGET:
+      EspnowTarget();
       currentSystemState = STATE_MENU;
       drawCurrentMenu();
       break;
@@ -668,6 +689,14 @@ void setup() {
   initSD();
   loadConfig(); // carrega /scaryrf.cfg (mainFreq, etc.)
   currentFreq = config.mainFreq; // frequencia de trabalho inicial = config
+
+  // Auto-log: restaura a preferencia e o contador de sequencia (autoNNNN.sub)
+  {
+    extern bool autoLogEnabled; // definido em Radiofreq.ino
+    extern void autoLogInit();
+    autoLogEnabled = (config.autoLog != 0);
+    if (autoLogEnabled) autoLogInit();
+  }
 
   // Tela inicial
   u8g2.clearBuffer();
