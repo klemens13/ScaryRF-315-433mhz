@@ -256,6 +256,63 @@ bool rawFallbackReplay(float mhz) {
   return true;
 }
 
+// ==================== AUTO-LOG DE SINAIS RECEBIDOS ====================
+// Quando habilitado no Config (autolog=1), todo sinal decodificado pelo
+// RCSwitch e gravado automaticamente em /Subghz/autoNNNN.sub, sem pedir nome.
+// Evita duplicar: so grava quando o codigo difere do ultimo registrado.
+extern struct Config config;
+bool autoLogEnabled = false; // nao-static: referenciado no setup (ScaryRF-V3.ino)
+static unsigned long autoLogLastCode = 0;
+static int autoLogSeq = 0;
+
+void autoLogInit() { // conta os autoNNNN.sub ja existentes para nao sobrescrever
+  autoLogSeq = 0;
+  if (!sdAvailable) return;
+  File dir = SD.open("/Subghz");
+  if (!dir) return;
+  File e = dir.openNextFile();
+  while (e) {
+    const char *nm = e.name();
+    int sl = String(nm).lastIndexOf('/'); if (sl >= 0) nm += sl + 1;
+    if (strncmp(nm, "auto", 4) == 0) {
+      int n = atoi(nm + 4);
+      if (n > autoLogSeq) autoLogSeq = n;
+    }
+    e.close();
+    e = dir.openNextFile();
+  }
+  dir.close();
+}
+
+void autoLogSave() {
+  if (!sdAvailable || rfData.receivedValue == 0) return;
+  if (rfData.receivedValue == autoLogLastCode) return; // repeticao do mesmo quadro
+  autoLogLastCode = rfData.receivedValue;
+
+  char path[32];
+  snprintf(path, sizeof(path), "/Subghz/auto%04d.sub", ++autoLogSeq);
+  File f = SD.open(path, FILE_WRITE);
+  if (!f) return;
+
+  unsigned long freqHz = (unsigned long)(rfData.mhz * 1000000.0 + 0.5);
+  int te = rfData.receivedDelay > 0 ? rfData.receivedDelay : 350;
+  unsigned long val = rfData.receivedValue;
+
+  f.println("Filetype: Flipper SubGhz Key File");
+  f.println("Version: 1");
+  f.print("Frequency: "); f.println(freqHz);
+  f.println("Preset: FuriHalSubGhzPresetOok650Async");
+  f.println("Protocol: Princeton");
+  f.print("Bit: "); f.println(rfData.receivedBitLength);
+  char keybuf[32];
+  snprintf(keybuf, sizeof(keybuf), "Key: 00 00 00 00 %02lX %02lX %02lX %02lX",
+           (val >> 24) & 0xFF, (val >> 16) & 0xFF, (val >> 8) & 0xFF, val & 0xFF);
+  f.println(keybuf);
+  f.print("TE: "); f.println(te);
+  f.print("RcProtocol: "); f.println(rfData.receivedProtocol);
+  f.close();
+}
+
 // ==================== FUNÇÃO DETECT (REPLAY) ====================
 void Detect() {
   static const CmdEntry replayCmds[] = {
@@ -369,6 +426,7 @@ void Detect() {
         rfData.receivedBitLength = mySwitch.getReceivedBitlength();
         rfData.receivedProtocol = mySwitch.getReceivedProtocol();
         rfData.receivedDelay = mySwitch.getReceivedDelay();
+        if (autoLogEnabled) autoLogSave(); // grava tudo que chegar, sem perguntar
       }
       mySwitch.resetAvailable();
     }
@@ -419,21 +477,22 @@ void ConfigMenu() {
   };
 
   int freqIdx = freqIndexFor(config.mainFreq);
-  int sel = 0;         // 0 = frequencia principal; 1 = nome do dispositivo
+  int sel = 0;         // 0 = frequencia principal; 1 = nome; 2 = autolog
   bool redraw = true;
 
   while (true) {
-    // LEFT salva tudo (freq + nome) e sai.
+    // LEFT salva tudo (freq + nome + autolog) e sai.
     if (btnLeft.isPressed()) {
       config.mainFreq = subghz_frequency_list[freqIdx] / 1000000.0;
+      config.autoLog = autoLogEnabled ? 1 : 0;
       saveConfig();
       showMessage("Config saved!");
       delay(600);
       return;
     }
 
-    // UP/DOWN alternam entre os 2 campos.
-    if (btnUp.isPressed() || btnDown.isPressed()) { sel ^= 1; redraw = true; }
+    // UP/DOWN alternam entre os campos.
+    if (btnUp.isPressed() || btnDown.isPressed()) { sel = (sel + 1) % 3; redraw = true; }
 
     if (btnOk.isPressed()) {
       if (sel == 0) {
@@ -452,12 +511,15 @@ void ConfigMenu() {
           u8g2.sendBuffer();
           delay(10);
         }
-      } else {
+      } else if (sel == 1) {
         // ---- Edita o nome do dispositivo (teclado; comeca em branco) ----
         if (editSignalName()) {
           strncpy(config.deviceName, signalName, sizeof(config.deviceName) - 1);
           config.deviceName[sizeof(config.deviceName) - 1] = '\0';
         }
+      } else {
+        // ---- Auto-log: OK liga/desliga ----
+        autoLogEnabled = !autoLogEnabled;
       }
       redraw = true;
     }
@@ -469,10 +531,12 @@ void ConfigMenu() {
       u8g2.setFont(u8g2_font_6x10_tf);
       u8g2.setCursor(0, 12); u8g2.print("Config");
       u8g2.drawHLine(0, 14, 128);
-      u8g2.setCursor(0, 28); u8g2.print(sel == 0 ? ">" : " ");
-      u8g2.setCursor(8, 28); u8g2.printf("Freq: %.2f MHz", mhz);
-      u8g2.setCursor(0, 40); u8g2.print(sel == 1 ? ">" : " ");
-      u8g2.setCursor(8, 40); u8g2.printf("Name: %s", config.deviceName);
+      u8g2.setCursor(0, 26); u8g2.print(sel == 0 ? ">" : " ");
+      u8g2.setCursor(8, 26); u8g2.printf("Freq: %.2f MHz", mhz);
+      u8g2.setCursor(0, 37); u8g2.print(sel == 1 ? ">" : " ");
+      u8g2.setCursor(8, 37); u8g2.printf("Name: %s", config.deviceName);
+      u8g2.setCursor(0, 48); u8g2.print(sel == 2 ? ">" : " ");
+      u8g2.setCursor(8, 48); u8g2.printf("AutoLog: %s", autoLogEnabled ? "ON" : "OFF");
       drawCommandBar(cfgCmds, 4);
       u8g2.sendBuffer();
     }

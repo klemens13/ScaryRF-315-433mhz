@@ -31,6 +31,7 @@ void loadConfig() {
     String key = line.substring(0, eq);
     String val = line.substring(eq + 1);
     if (key == "mainFreq") config.mainFreq = val.toFloat();
+    else if (key == "autoLog") config.autoLog = (uint8_t)constrain(val.toInt(), 0, 1);
     else if (key == "deviceName" && val.length() > 0) {
       val.toCharArray(config.deviceName, sizeof(config.deviceName));
     }
@@ -48,6 +49,8 @@ void saveConfig() {
   f.println(config.mainFreq, 2);
   f.print("deviceName=");
   f.println(config.deviceName);
+  f.print("autoLog=");
+  f.println(config.autoLog);
   f.close();
 }
 

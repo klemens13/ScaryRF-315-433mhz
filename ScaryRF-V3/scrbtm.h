@@ -8,6 +8,50 @@
 // funcoes, mas nao variaveis globais.
 extern char signalName[16];
 
+// ==================== PROTOTIPOS ENTRE SKETCH FILES ====================
+// O Arduino so auto-gera prototipos dentro de cada .ino; ao chamar funcoes de
+// OUTRO arquivo que aparece mais tarde na ordem alfabetica de concatenacao
+// (ex.: Espnow.ino -> Radiofreq/Wifi/Bluetooth), declaramos aqui. Os tipos
+// globais ja estao incluidos pelo sketch principal antes deste header.
+extern U8G2_SH1106_128X64_NONAME_F_HW_I2C u8g2;
+extern RCSwitch mySwitch;
+
+extern float currentFreq;
+extern bool sdAvailable;
+
+extern const uint32_t subghz_frequency_list[];
+#define FREQ_LIST_LEN_EXT (sizeof(subghz_frequency_list) / sizeof(subghz_frequency_list[0]))
+
+float applyFreqIndex(int idx);
+void retransmitSignal(float mhz);
+bool rawFallbackReplay(float mhz);
+void playAllSubs(String folder);
+
+// Definidos em Radiofreq.ino (usados pelo ESP-NOW target)
+#define RAW_REPLAY_REPEATS 5
+#define RAW_REPLAY_GAP_MS  20
+
+// Layout identico ao struct RawCapture de Radiofreq.ino; declarado aqui apenas
+// para o ESP-NOW poder armar a ISR de captura. Os nomes de tipo diferentes
+// evitam conflito com a definicao do .ino.
+struct RawCaptureDecl {
+  volatile unsigned long rawData[800];
+  volatile unsigned int dataPoints;
+  volatile unsigned long lastTime;
+  volatile bool initialLevel;
+  volatile bool recording;
+};
+extern RawCaptureDecl rawCapture;
+extern void rawCaptureISR();
+
+void startDeauth(int wifi_number, int attack_type, uint16_t reason);
+void stopDeauth();
+
+void Blesetup();
+void Bleloop();
+bool editSignalName();
+void saveSignal();
+
 // ==================== TIPOS DA BARRA DE COMANDOS ====================
 // Direcoes/acoes possiveis em um item da barra de comandos do rodape.
 enum CmdDir
